@@ -441,7 +441,14 @@ fn hook_watchdog_tick() {
         );
         uninstall_hooks();
         match install_hooks() {
-            Ok(()) => log::warn!("re-installed low-level input hooks"),
+            Ok(()) => {
+                log::warn!("re-installed low-level input hooks");
+                if reconcile_host_modifiers() {
+                    if let Some(pos) = ACTIVE_CLIENT.get() {
+                        send_host_modifier_state(pos);
+                    }
+                }
+            }
             Err(e) => log::error!("failed to re-install low-level input hooks: {e:?}"),
         }
     }
@@ -590,6 +597,8 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
         return CallNextHookEx(None, ncode, wparam, lparam);
     }
     HOOK_FIRED.store(true, Ordering::Relaxed);
+    let modifiers_repaired = reconcile_host_modifiers();
+    let capture_was_active = ACTIVE_CLIENT.get().is_some();
     let active = check_client_activation(wparam, lparam, false);
 
     /* no client was active */
@@ -601,6 +610,13 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
     let Some(pos) = ACTIVE_CLIENT.get() else {
         return LRESULT(1);
     };
+
+    // A fresh Begin already carries the complete snapshot. During an existing
+    // capture, publish a correction before the mouse event so a missed key-up
+    // cannot affect the click or motion that exposed it.
+    if modifiers_repaired && capture_was_active {
+        send_host_modifier_state(pos);
+    }
 
     /* convert to mousehop event */
     let Some(pointer_event) = to_mouse_event(wparam, lparam) else {
@@ -748,19 +764,8 @@ fn host_modifier_snapshot() -> Vec<CaptureEvent> {
     const CONTROL_MASK: u32 = 1 << 2;
     const ALT_MASK: u32 = 1 << 3;
     const SUPER_MASK: u32 = 1 << 6;
-    const ORDERED_MODIFIERS: [Linux; 8] = [
-        Linux::KeyLeftShift,
-        Linux::KeyRightShift,
-        Linux::KeyLeftCtrl,
-        Linux::KeyRightCtrl,
-        Linux::KeyLeftAlt,
-        Linux::KeyRightalt,
-        Linux::KeyLeftMeta,
-        Linux::KeyRightmeta,
-    ];
-
     HOST_MODIFIERS.with_borrow(|pressed| {
-        let mut events = ORDERED_MODIFIERS
+        let mut events = crate::windows_keyboard::MODIFIER_KEYS
             .into_iter()
             .filter(|key| pressed.contains(key))
             .map(|key| {
@@ -791,6 +796,31 @@ fn host_modifier_snapshot() -> Vec<CaptureEvent> {
         )));
         events
     })
+}
+
+fn reconcile_host_modifiers() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
+        VK_RSHIFT, VK_RWIN,
+    };
+
+    let actual = [
+        (Linux::KeyLeftShift, VK_LSHIFT),
+        (Linux::KeyRightShift, VK_RSHIFT),
+        (Linux::KeyLeftCtrl, VK_LCONTROL),
+        (Linux::KeyRightCtrl, VK_RCONTROL),
+        (Linux::KeyLeftAlt, VK_LMENU),
+        (Linux::KeyRightalt, VK_RMENU),
+        (Linux::KeyLeftMeta, VK_LWIN),
+        (Linux::KeyRightmeta, VK_RWIN),
+    ]
+    .into_iter()
+    .filter_map(|(key, vk)| (unsafe { GetAsyncKeyState(vk.0 as i32) } < 0).then_some(key))
+    .collect::<HashSet<_>>();
+
+    HOST_KEY_ROUTING.with_borrow_mut(|routing| routing.reconcile_modifiers(&actual));
+    HOST_MODIFIERS
+        .with_borrow_mut(|tracked| crate::windows_keyboard::reconcile_modifiers(tracked, actual))
 }
 
 fn host_modifier_held(modifier: CrossingModifier) -> bool {

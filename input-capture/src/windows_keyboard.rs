@@ -1,6 +1,34 @@
 //! Keep the local half of a key gesture balanced across pointer ownership changes.
 use std::collections::HashSet;
 
+use input_event::scancode::Linux;
+
+pub(crate) const MODIFIER_KEYS: [Linux; 8] = [
+    Linux::KeyLeftShift,
+    Linux::KeyRightShift,
+    Linux::KeyLeftCtrl,
+    Linux::KeyRightCtrl,
+    Linux::KeyLeftAlt,
+    Linux::KeyRightalt,
+    Linux::KeyLeftMeta,
+    Linux::KeyRightmeta,
+];
+
+/// Replace hook-derived modifier state with a fresh OS snapshot. Low-level
+/// hooks can be removed by Windows without delivering the final key-up; the
+/// next mouse event or watchdog recovery must then repair the peer state.
+pub(crate) fn reconcile_modifiers(
+    tracked: &mut HashSet<Linux>,
+    actual: impl IntoIterator<Item = Linux>,
+) -> bool {
+    let actual = actual.into_iter().collect::<HashSet<_>>();
+    if *tracked == actual {
+        return false;
+    }
+    *tracked = actual;
+    true
+}
+
 #[derive(Default)]
 pub(crate) struct HostKeyRouting {
     local_down: HashSet<u32>,
@@ -17,6 +45,14 @@ impl HostKeyRouting {
         } else {
             false
         }
+    }
+
+    pub fn reconcile_modifiers(&mut self, actual: &HashSet<Linux>) {
+        self.local_down.retain(|key| {
+            Linux::try_from(*key)
+                .ok()
+                .is_none_or(|key| !MODIFIER_KEYS.contains(&key) || actual.contains(&key))
+        });
     }
 }
 
@@ -53,5 +89,21 @@ mod tests {
             assert!(!route.pass_to_host(key as u32, 0, true));
         }
         assert!(route.pass_to_host(KeyLeftCtrl as u32, 0, false));
+    }
+
+    #[test]
+    fn physical_snapshot_repairs_a_missed_shift_release() {
+        let mut tracked = HashSet::from([KeyLeftShift, KeyRightCtrl]);
+        assert!(reconcile_modifiers(&mut tracked, [KeyRightCtrl]));
+        assert_eq!(tracked, HashSet::from([KeyRightCtrl]));
+        assert!(!reconcile_modifiers(&mut tracked, [KeyRightCtrl]));
+    }
+
+    #[test]
+    fn repaired_physical_state_clears_stale_local_routing() {
+        let mut route = HostKeyRouting::default();
+        assert!(route.pass_to_host(KeyLeftShift as u32, 1, false));
+        route.reconcile_modifiers(&HashSet::new());
+        assert!(!route.pass_to_host(KeyLeftShift as u32, 0, true));
     }
 }
