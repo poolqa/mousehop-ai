@@ -320,6 +320,11 @@ struct InputCaptureState {
     crossing_modifiers: HashMap<Position, CrossingModifier>,
     /// the currently entered capture position, if any
     current_pos: Option<Position>,
+    /// Last aggregate modifier state published for the current capture. Quartz
+    /// can occasionally omit a FlagsChanged transition around system
+    /// shortcuts. Rechecking the flags carried by later events lets the peer
+    /// repair a missing key-up without flooding pointer motion with snapshots.
+    forwarded_modifiers: Option<ModifierState>,
     /// Whether this backend has successfully hidden the Quartz cursor. Keep
     /// this separate from `current_pos`: a disabled event tap must surrender
     /// capture ownership before it knows whether showing the cursor succeeded.
@@ -469,6 +474,7 @@ impl InputCaptureState {
             active_clients: Lazy::new(HashSet::new),
             crossing_modifiers: HashMap::new(),
             current_pos: None,
+            forwarded_modifiers: None,
             cursor_hidden: false,
             tap_recovery_generation: 0,
             tap_recovery_pending: None,
@@ -483,6 +489,7 @@ impl InputCaptureState {
 
     fn begin_event_tap_recovery(&mut self) -> ProducerEvent {
         self.restore_caps_lock_mapping("event-tap recovery");
+        self.forwarded_modifiers = None;
         event_tap_disabled_transition(
             &mut self.current_pos,
             &mut self.tap_recovery_generation,
@@ -622,6 +629,7 @@ impl InputCaptureState {
                     self.current_pos
                 );
                 self.restore_caps_lock_mapping("capture release");
+                self.forwarded_modifiers = None;
                 if self.current_pos.take().is_some() {
                     // We hold the callback's state mutex for this whole
                     // transition, so clearing ownership first prevents any
@@ -675,6 +683,7 @@ impl InputCaptureState {
                 if self.current_pos == Some(p) {
                     self.restore_caps_lock_mapping("client destruction");
                     self.current_pos = None;
+                    self.forwarded_modifiers = None;
                     self.show_cursor()?;
                 }
             }
@@ -841,6 +850,54 @@ fn modifier_masks(flags: CGEventFlags) -> (XMods, XMods) {
     }
 
     (depressed, locked)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ModifierState {
+    depressed: u32,
+    locked: u32,
+}
+
+fn modifier_state(flags: CGEventFlags) -> ModifierState {
+    let (depressed, locked) = modifier_masks(flags);
+    ModifierState {
+        depressed: depressed.bits(),
+        locked: locked.bits(),
+    }
+}
+
+/// Publish a corrective aggregate snapshot when a later captured event proves
+/// that a modifier transition was missed. FlagsChanged and mouse-button paths
+/// already include a snapshot, so reuse it instead of adding a duplicate.
+fn reconcile_modifier_state(
+    previous: &mut Option<ModifierState>,
+    flags: CGEventFlags,
+    events: &mut Vec<CaptureEvent>,
+) {
+    let current = modifier_state(flags);
+    if previous.replace(current) == Some(current) {
+        return;
+    }
+    let already_present = events.iter().any(|event| {
+        matches!(
+            event,
+            CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Modifiers {
+                depressed,
+                locked,
+                ..
+            })) if *depressed == current.depressed && *locked == current.locked
+        )
+    });
+    if !already_present {
+        events.push(CaptureEvent::Input(Event::Keyboard(
+            KeyboardEvent::Modifiers {
+                depressed: current.depressed,
+                latched: 0,
+                locked: current.locked,
+                group: 0,
+            },
+        )));
+    }
 }
 
 fn crossing_modifier_held(modifier: CrossingModifier, flags: CGEventFlags) -> bool {
@@ -1330,6 +1387,11 @@ fn create_event_tap<'a>(
                     log::error!("Failed to get events: {e}");
                 },
             );
+            reconcile_modifier_state(
+                &mut state.forwarded_modifiers,
+                cg_ev.get_flags(),
+                &mut res_events,
+            );
 
             // Keep (hidden) cursor at the edge of the screen
             if matches!(
@@ -1387,6 +1449,7 @@ fn create_event_tap<'a>(
                         normalized_cursor,
                     });
                     res_events.extend(modifier_snapshot(cg_ev.get_flags()));
+                    state.forwarded_modifiers = Some(modifier_state(cg_ev.get_flags()));
                     notify_tx
                         .blocking_send(ProducerEvent::Grab(new_pos))
                         .expect("Failed to send notification");
@@ -2175,6 +2238,52 @@ mod modifier_tests {
     }
 
     #[test]
+    fn later_motion_repairs_a_missing_shift_release_once() {
+        let shift = flags(CGEventFlags::CGEventFlagShift.bits());
+        let mut previous = Some(modifier_state(shift));
+        let mut events = vec![CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
+            time: 0,
+            dx: 4.0,
+            dy: 0.0,
+        }))];
+
+        reconcile_modifier_state(&mut previous, CGEventFlags::empty(), &mut events);
+        assert!(matches!(
+            events.last(),
+            Some(CaptureEvent::Input(Event::Keyboard(
+                KeyboardEvent::Modifiers {
+                    depressed: 0,
+                    locked: 0,
+                    ..
+                }
+            )))
+        ));
+
+        let count = events.len();
+        reconcile_modifier_state(&mut previous, CGEventFlags::empty(), &mut events);
+        assert_eq!(
+            events.len(),
+            count,
+            "unchanged motion must not flood snapshots"
+        );
+    }
+
+    #[test]
+    fn existing_flags_changed_snapshot_is_not_duplicated() {
+        let mut previous = Some(modifier_state(flags(CGEventFlags::CGEventFlagShift.bits())));
+        let mut events = vec![CaptureEvent::Input(Event::Keyboard(
+            KeyboardEvent::Modifiers {
+                depressed: 0,
+                latched: 0,
+                locked: 0,
+                group: 0,
+            },
+        ))];
+        reconcile_modifier_state(&mut previous, CGEventFlags::empty(), &mut events);
+        assert_eq!(events.len(), 1);
+    }
+
+    #[test]
     fn device_flags_report_each_physical_modifier_key_independently() {
         let cases = [
             (KeyLeftCtrl, NX_DEVICE_LCTRL_KEY_MASK),
@@ -2429,6 +2538,7 @@ mod modifier_tests {
             active_clients: Lazy::new(HashSet::new),
             crossing_modifiers: HashMap::new(),
             current_pos: Some(Position::Right),
+            forwarded_modifiers: None,
             cursor_hidden: true,
             tap_recovery_generation: 0,
             tap_recovery_pending: None,
