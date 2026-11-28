@@ -14,29 +14,15 @@ pub(crate) const MODIFIER_KEYS: [Linux; 8] = [
     Linux::KeyRightmeta,
 ];
 
-/// Replace hook-derived modifier state with a fresh OS snapshot. Low-level
-/// hooks can be removed by Windows without delivering the final key-up; the
-/// next mouse event or watchdog recovery must then repair the peer state.
-pub(crate) fn reconcile_modifiers(
-    tracked: &mut HashSet<Linux>,
-    actual: impl IntoIterator<Item = Linux>,
-) -> bool {
-    let actual = actual.into_iter().collect::<HashSet<_>>();
-    if *tracked == actual {
-        return false;
-    }
-    *tracked = actual;
-    true
-}
-
 #[derive(Default)]
 pub(crate) struct HostKeyRouting {
     local_down: HashSet<u32>,
+    captured_modifiers: HashSet<Linux>,
 }
 impl HostKeyRouting {
     /// Whether this physical transition must also reach local Windows.
     pub fn pass_to_host(&mut self, key: u32, state: u8, captured: bool) -> bool {
-        if state == 0 {
+        let pass = if state == 0 {
             let started_locally = self.local_down.remove(&key);
             !captured || started_locally
         } else if !captured {
@@ -44,15 +30,42 @@ impl HostKeyRouting {
             true
         } else {
             false
+        };
+        if let Some(modifier) = Linux::try_from(key)
+            .ok()
+            .filter(|key| MODIFIER_KEYS.contains(key))
+        {
+            if state == 0 || pass {
+                self.captured_modifiers.remove(&modifier);
+            } else if !self.local_down.contains(&key) {
+                self.captured_modifiers.insert(modifier);
+            }
         }
+        pass
     }
 
-    pub fn reconcile_modifiers(&mut self, actual: &HashSet<Linux>) {
+    pub fn clear_captured_modifiers(&mut self) {
+        self.captured_modifiers.clear();
+    }
+
+    pub fn reconcile_modifiers(
+        &mut self,
+        tracked: &mut HashSet<Linux>,
+        mut actual: HashSet<Linux>,
+    ) -> bool {
         self.local_down.retain(|key| {
             Linux::try_from(*key)
                 .ok()
                 .is_none_or(|key| !MODIFIER_KEYS.contains(&key) || actual.contains(&key))
         });
+        // A key-down swallowed by the hook may be absent from GetAsyncKeyState.
+        // Use the hook's transitions for those keys, including across a handoff.
+        actual.extend(self.captured_modifiers.iter().copied());
+        if *tracked == actual {
+            return false;
+        }
+        *tracked = actual;
+        true
     }
 }
 
@@ -93,17 +106,47 @@ mod tests {
 
     #[test]
     fn physical_snapshot_repairs_a_missed_shift_release() {
+        let mut route = HostKeyRouting::default();
         let mut tracked = HashSet::from([KeyLeftShift, KeyRightCtrl]);
-        assert!(reconcile_modifiers(&mut tracked, [KeyRightCtrl]));
+        assert!(route.reconcile_modifiers(&mut tracked, HashSet::from([KeyRightCtrl])));
         assert_eq!(tracked, HashSet::from([KeyRightCtrl]));
-        assert!(!reconcile_modifiers(&mut tracked, [KeyRightCtrl]));
+        assert!(!route.reconcile_modifiers(&mut tracked, HashSet::from([KeyRightCtrl])));
     }
 
     #[test]
     fn repaired_physical_state_clears_stale_local_routing() {
         let mut route = HostKeyRouting::default();
         assert!(route.pass_to_host(KeyLeftShift as u32, 1, false));
-        route.reconcile_modifiers(&HashSet::new());
+        assert!(!route.pass_to_host(KeyLeftShift as u32, 1, true));
+        let mut tracked = HashSet::from([KeyLeftShift]);
+        assert!(route.reconcile_modifiers(&mut tracked, HashSet::new()));
+        assert!(tracked.is_empty());
         assert!(!route.pass_to_host(KeyLeftShift as u32, 0, true));
+    }
+
+    #[test]
+    fn polling_does_not_drop_a_modifier_swallowed_by_the_hook() {
+        for key in MODIFIER_KEYS {
+            let mut route = HostKeyRouting::default();
+            assert!(!route.pass_to_host(key as u32, 1, true));
+            let mut tracked = HashSet::from([key]);
+            assert!(!route.reconcile_modifiers(&mut tracked, HashSet::new()));
+            assert_eq!(tracked, HashSet::from([key]));
+
+            assert!(!route.pass_to_host(key as u32, 0, true));
+            tracked.remove(&key);
+            assert!(!route.reconcile_modifiers(&mut tracked, HashSet::new()));
+            assert!(tracked.is_empty());
+        }
+    }
+
+    #[test]
+    fn session_lock_discards_captured_modifier_state() {
+        let mut route = HostKeyRouting::default();
+        assert!(!route.pass_to_host(KeyRightalt as u32, 1, true));
+        route.clear_captured_modifiers();
+        let mut tracked = HashSet::new();
+        assert!(!route.reconcile_modifiers(&mut tracked, HashSet::new()));
+        assert!(tracked.is_empty());
     }
 }

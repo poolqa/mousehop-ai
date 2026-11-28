@@ -702,6 +702,7 @@ unsafe extern "system" fn window_proc(
             WTS_SESSION_LOCK => {
                 HOST_LOCKED.set(true);
                 HOST_MODIFIERS.with_borrow_mut(HashSet::clear);
+                HOST_KEY_ROUTING.with_borrow_mut(|routing| routing.clear_captured_modifiers());
                 if let Some(pos) = ACTIVE_CLIENT.take() {
                     log::info!("host session locked mid-capture; releasing");
                     let _ = try_send_event(pos, CaptureEvent::AutoRelease);
@@ -818,9 +819,9 @@ fn reconcile_host_modifiers() -> bool {
     .filter_map(|(key, vk)| (unsafe { GetAsyncKeyState(vk.0 as i32) } < 0).then_some(key))
     .collect::<HashSet<_>>();
 
-    HOST_KEY_ROUTING.with_borrow_mut(|routing| routing.reconcile_modifiers(&actual));
-    HOST_MODIFIERS
-        .with_borrow_mut(|tracked| crate::windows_keyboard::reconcile_modifiers(tracked, actual))
+    HOST_MODIFIERS.with_borrow_mut(|tracked| {
+        HOST_KEY_ROUTING.with_borrow_mut(|routing| routing.reconcile_modifiers(tracked, actual))
+    })
 }
 
 fn host_modifier_held(modifier: CrossingModifier) -> bool {
