@@ -8,6 +8,7 @@ description = "Native Windows lifecycle helper for the Mousehop installer"
 
 [dependencies]
 sha2 = "0.10"
+time = "0.3.47"
 
 [target.'cfg(windows)'.dependencies]
 toml = "0.8"

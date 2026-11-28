@@ -10,13 +10,19 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_ALREADY_EXISTS, ERROR_NO_MORE_FILES, ERROR_SERVICE_DOES_NOT_EXIST,
-            ERROR_SERVICE_NOT_ACTIVE, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0,
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_NO_MORE_FILES,
+            ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, GetLastError, HANDLE, HLOCAL,
+            LUID, LocalFree, WAIT_OBJECT_0,
         },
         NetworkManagement::{IpHelper::*, WindowsFirewall::*},
         Networking::WinSock::{AF_INET, AF_INET6},
         Security::{Authorization::*, *},
-        Storage::FileSystem::{CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT},
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL,
+        },
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -92,6 +98,10 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
 }
 
+fn with_context<T>(result: io::Result<T>, operation: impl std::fmt::Display) -> io::Result<T> {
+    result.map_err(|error| invalid(format!("{operation}: {}", super::error_message(&error))))
+}
+
 struct Layout {
     install: PathBuf,
     data: PathBuf,
@@ -161,12 +171,122 @@ fn trusted_sid(sid: PSID) -> bool {
     }
 }
 
+fn open_for_acl_inspection(path: &Path) -> io::Result<Handle> {
+    // The service may own old files whose ACL denies READ_CONTROL to the
+    // elevated installer. Enable backup privilege only while opening the file.
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )?;
+        let token = Handle(token);
+        let mut luid = LUID::default();
+        LookupPrivilegeValueW(None, SE_BACKUP_NAME, &mut luid)?;
+        let enabled = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let mut previous = TOKEN_PRIVILEGES::default();
+        let mut needed = 0;
+        AdjustTokenPrivileges(
+            token.0,
+            false,
+            Some(&enabled),
+            size_of_val(&previous) as u32,
+            Some(&mut previous),
+            Some(&mut needed),
+        )?;
+        let error = GetLastError();
+        if error.0 != 0 {
+            return Err(io::Error::from_raw_os_error(error.0 as i32));
+        }
+        let file = CreateFileW(
+            PCWSTR(path_wide(path).as_ptr()),
+            (READ_CONTROL | FILE_READ_ATTRIBUTES).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        .map(Handle);
+        AdjustTokenPrivileges(token.0, false, Some(&previous), 0, None, None)?;
+        let error = GetLastError();
+        if error.0 != 0 {
+            return Err(io::Error::from_raw_os_error(error.0 as i32));
+        }
+        Ok(file?)
+    }
+}
+
+fn read_file_security(path: &Path) -> io::Result<(Descriptor, PSID, *mut ACL)> {
+    unsafe {
+        let mut owner = PSID::default();
+        let mut acl = std::ptr::null_mut();
+        let mut raw = PSECURITY_DESCRIPTOR::default();
+        let info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let result = GetNamedSecurityInfoW(
+            PCWSTR(path_wide(path).as_ptr()),
+            SE_FILE_OBJECT,
+            info,
+            Some(&mut owner),
+            None,
+            Some(&mut acl),
+            None,
+            &mut raw,
+        );
+        let descriptor = Descriptor(raw);
+        if result != ERROR_ACCESS_DENIED {
+            result.ok()?;
+            return Ok((descriptor, owner, acl));
+        }
+
+        let file = with_context(
+            open_for_acl_inspection(path),
+            "Open file with backup privilege",
+        )?;
+        let mut metadata = BY_HANDLE_FILE_INFORMATION::default();
+        GetFileInformationByHandle(file.0, &mut metadata)?;
+        if metadata.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(invalid("Reparse point not allowed"));
+        }
+        raw = PSECURITY_DESCRIPTOR::default();
+        let result = GetSecurityInfo(
+            file.0,
+            SE_FILE_OBJECT,
+            info,
+            Some(&mut owner),
+            None,
+            Some(&mut acl),
+            None,
+            Some(&mut raw),
+        );
+        let descriptor = Descriptor(raw);
+        result.ok()?;
+        Ok((descriptor, owner, acl))
+    }
+}
+
 /// Validate before modifying a tree: never recurse through a junction while elevated.
 fn trusted_tree(path: &Path) -> io::Result<()> {
+    validate_tree(path, None)
+}
+
+fn validate_tree(path: &Path, expired_log_cutoff: Option<time::Date>) -> io::Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+        Err(e) => {
+            return with_context(
+                Err(e),
+                format_args!("Read attributes of {}", path.display()),
+            );
+        }
     };
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
         return Err(invalid(format!(
@@ -174,66 +294,154 @@ fn trusted_tree(path: &Path) -> io::Result<()> {
             path.display()
         )));
     }
-    unsafe {
-        let mut owner = PSID::default();
-        let mut acl = std::ptr::null_mut();
-        let mut raw = PSECURITY_DESCRIPTOR::default();
-        GetNamedSecurityInfoW(
-            PCWSTR(path_wide(path).as_ptr()),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            Some(&mut owner),
-            None,
-            Some(&mut acl),
-            None,
-            &mut raw,
-        )
-        .ok()?;
-        let _descriptor = Descriptor(raw);
+    {
+        let (_descriptor, owner, acl) = with_context(
+            read_file_security(path),
+            format_args!("Read owner and ACL of {}", path.display()),
+        )?;
         if !trusted_sid(owner) {
             return Err(invalid(format!("Untrusted owner: {}", path.display())));
         }
         if acl.is_null() {
             return Err(invalid(format!("Unrestricted access: {}", path.display())));
         }
-        for index in 0..u32::from((*acl).AceCount) {
-            let mut raw = std::ptr::null_mut();
-            GetAce(acl, index, &mut raw)?;
-            let header = &*raw.cast::<ACE_HEADER>();
-            // Fail closed for unfamiliar allow-ACE formats rather than treating
-            // an object-specific or callback ACE as an ordinary file ACE.
-            if header.AceType == ACCESS_ALLOWED_ACE_TYPE as u8 {
-                let ace = &*raw.cast::<ACCESS_ALLOWED_ACE>();
-                let sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
-                // Write, append, attributes, delete-child, delete, WRITE_DAC,
-                // WRITE_OWNER, GENERIC_WRITE or GENERIC_ALL. Read is allowed.
-                if ace.Mask & 0x500d_0156 != 0 && !trusted_sid(sid) {
-                    return Err(invalid(format!(
-                        "Non-administrator write access: {}",
-                        path.display()
-                    )));
+        unsafe {
+            for index in 0..u32::from((*acl).AceCount) {
+                let mut raw = std::ptr::null_mut();
+                GetAce(acl, index, &mut raw)?;
+                let header = &*raw.cast::<ACE_HEADER>();
+                // Fail closed for unfamiliar allow-ACE formats rather than treating
+                // an object-specific or callback ACE as an ordinary file ACE.
+                if header.AceType == ACCESS_ALLOWED_ACE_TYPE as u8 {
+                    let ace = &*raw.cast::<ACCESS_ALLOWED_ACE>();
+                    let sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
+                    // Write, append, attributes, delete-child, delete, WRITE_DAC,
+                    // WRITE_OWNER, GENERIC_WRITE or GENERIC_ALL. Read is allowed.
+                    if ace.Mask & 0x500d_0156 != 0 && !trusted_sid(sid) {
+                        return Err(invalid(format!(
+                            "Non-administrator write access: {}",
+                            path.display()
+                        )));
+                    }
+                } else if header.AceType != ACCESS_DENIED_ACE_TYPE as u8 {
+                    return Err(invalid(format!("Unsupported file ACL: {}", path.display())));
                 }
-            } else if header.AceType != ACCESS_DENIED_ACE_TYPE as u8 {
-                return Err(invalid(format!("Unsupported file ACL: {}", path.display())));
             }
         }
     }
     if metadata.is_dir() {
-        for entry in fs::read_dir(path)? {
-            trusted_tree(&entry?.path())?;
+        let entries = with_context(
+            fs::read_dir(path),
+            format_args!("List directory {}", path.display()),
+        )?;
+        for entry in entries {
+            let entry = with_context(entry, format_args!("Read entry in {}", path.display()))?;
+            let child = entry.path();
+            if expired_log_cutoff.is_some_and(|cutoff| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| super::expired_service_log(name, cutoff))
+            }) {
+                let metadata = with_context(
+                    entry.metadata(),
+                    format_args!("Read attributes of {}", child.display()),
+                )?;
+                if metadata.is_file()
+                    && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+                {
+                    continue;
+                }
+            }
+            trusted_tree(&child)?;
         }
     }
     Ok(())
 }
 
-fn protect_directory(path: &Path, public_read: bool) -> io::Result<()> {
-    trusted_tree(path)?;
-    let sddl = if public_read {
+fn directory_security(public_read: bool) -> io::Result<Descriptor> {
+    descriptor(if public_read {
         "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)"
     } else {
         "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-    };
-    let security = descriptor(sddl)?;
+    })
+}
+
+fn has_standard_service_data_acl(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if metadata.is_dir()
+                && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 => {}
+        Ok(_) => {
+            return Err(invalid(format!(
+                "Expected a service data directory without reparse points: {}",
+                path.display()
+            )));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let (current, owner, acl) = with_context(
+        read_file_security(path),
+        format_args!("Read owner and ACL of {}", path.display()),
+    )?;
+    if !trusted_sid(owner) || acl.is_null() {
+        return Ok(false);
+    }
+    let standard = directory_security(true)?;
+    unsafe {
+        let mut control = 0;
+        GetSecurityDescriptorControl(current.0, &mut control, &mut 0)?;
+        if control & SE_DACL_PROTECTED.0 == 0 {
+            return Ok(false);
+        }
+        let mut expected = std::ptr::null_mut();
+        GetSecurityDescriptorDacl(
+            standard.0,
+            &mut false.into(),
+            &mut expected,
+            &mut false.into(),
+        )?;
+        if (*acl).AceCount != (*expected).AceCount {
+            return Ok(false);
+        }
+        for index in 0..u32::from((*acl).AceCount) {
+            let mut actual_ace = std::ptr::null_mut();
+            let mut expected_ace = std::ptr::null_mut();
+            GetAce(acl, index, &mut actual_ace)?;
+            GetAce(expected, index, &mut expected_ace)?;
+            let bytes = |ace: *const ACE_HEADER| {
+                std::slice::from_raw_parts(ace.cast::<u8>(), usize::from((*ace).AceSize))
+            };
+            if bytes(actual_ace.cast()) != bytes(expected_ace.cast()) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn validate_service_data(path: &Path) -> io::Result<bool> {
+    let already_protected = has_standard_service_data_acl(path)?;
+    // Expired dated logs are only ever unlinked by log retention. Ignore
+    // regular files of this kind only when we also avoid ACL propagation.
+    let cutoff =
+        already_protected.then(|| time::OffsetDateTime::now_utc().date() - time::Duration::days(6));
+    validate_tree(path, cutoff)?;
+    Ok(already_protected)
+}
+
+fn protect_service_data(path: &Path) -> io::Result<()> {
+    if validate_service_data(path)? {
+        println!("Protected directory already up to date: {}", path.display());
+        return Ok(());
+    }
+    protect_directory(path, true)
+}
+
+fn protect_directory(path: &Path, public_read: bool) -> io::Result<()> {
+    trusted_tree(path)?;
+    let security = directory_security(public_read)?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: security.0.0,
@@ -242,7 +450,10 @@ fn protect_directory(path: &Path, public_read: bool) -> io::Result<()> {
     unsafe {
         if let Err(e) = CreateDirectoryW(PCWSTR(path_wide(path).as_ptr()), Some(&attributes)) {
             if error_code(&e) != ERROR_ALREADY_EXISTS.0 {
-                return Err(e.into());
+                return with_context(
+                    Err(e.into()),
+                    format_args!("Create directory {}", path.display()),
+                );
             }
             // Recheck if another process created the path since the first check.
             trusted_tree(path)?;
@@ -250,7 +461,7 @@ fn protect_directory(path: &Path, public_read: bool) -> io::Result<()> {
             GetSecurityDescriptorOwner(security.0, &mut owner, &mut false.into())?;
             let mut acl = std::ptr::null_mut();
             GetSecurityDescriptorDacl(security.0, &mut false.into(), &mut acl, &mut false.into())?;
-            SetNamedSecurityInfoW(
+            let result = SetNamedSecurityInfoW(
                 PCWSTR(path_wide(path).as_ptr()),
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION
@@ -261,7 +472,11 @@ fn protect_directory(path: &Path, public_read: bool) -> io::Result<()> {
                 Some(acl),
                 None,
             )
-            .ok()?;
+            .ok();
+            with_context(
+                result.map_err(Into::into),
+                format_args!("Set owner and ACL of {}", path.display()),
+            )?;
         }
     }
     println!("Protected directory: {}", path.display());
@@ -385,9 +600,13 @@ fn wait_service(service: &ServiceHandle, expected: SERVICE_STATUS_CURRENT_STATE)
     }
 }
 fn stop_service(manager: &ServiceHandle, layout: &Layout) -> io::Result<()> {
-    if let Some(service) = open_service(manager)? {
-        verify_service(&service, layout)?;
-        let state = status(&service)?.dwCurrentState;
+    if let Some(service) = with_context(open_service(manager), "Open service Mousehop")? {
+        with_context(
+            verify_service(&service, layout),
+            "Verify the installed service configuration",
+        )?;
+        let state =
+            with_context(status(&service), "Query the installed service status")?.dwCurrentState;
         if state != SERVICE_STOPPED {
             println!("Stopping installed Mousehop service");
             if state != SERVICE_STOP_PENDING {
@@ -396,11 +615,14 @@ fn stop_service(manager: &ServiceHandle, layout: &Layout) -> io::Result<()> {
                     unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut stopped) }
                 {
                     if error_code(&e) != ERROR_SERVICE_NOT_ACTIVE.0 {
-                        return Err(e.into());
+                        return with_context(Err(e.into()), "Send the service stop command");
                     }
                 }
             }
-            wait_service(&service, SERVICE_STOPPED)?;
+            with_context(
+                wait_service(&service, SERVICE_STOPPED),
+                "Wait for the service to stop",
+            )?;
         }
     }
     Ok(())
@@ -818,18 +1040,34 @@ pub fn run() -> io::Result<()> {
     println!("Native Mousehop installer: {action} (no PowerShell)");
     match action.as_str() {
         "Prepare" => {
-            trusted_tree(&layout.install)?;
-            trusted_tree(&layout.data)?;
-            stop_service(&manager, &layout)?;
-            stop_installed_processes(&layout)?;
-            check_port(&layout, silent)?;
-            protect_directory(&layout.install, true)?;
-            protect_identity(&layout.data.join("identity.pem"))?;
-            protect_directory(&layout.data, true)?;
+            with_context(trusted_tree(&layout.install), "Validate installed files")?;
+            with_context(validate_service_data(&layout.data), "Validate service data")?;
+            with_context(stop_service(&manager, &layout), "Stop the Mousehop service")?;
+            with_context(
+                stop_installed_processes(&layout),
+                "Stop installed Mousehop processes",
+            )?;
+            with_context(
+                check_port(&layout, silent),
+                "Check the Mousehop service port",
+            )?;
+            with_context(
+                protect_directory(&layout.install, true),
+                format_args!("Protect {}", layout.install.display()),
+            )?;
+            let identity = layout.data.join("identity.pem");
+            with_context(
+                protect_identity(&identity),
+                format_args!("Protect {}", identity.display()),
+            )?;
+            with_context(
+                protect_service_data(&layout.data),
+                format_args!("Protect {}", layout.data.display()),
+            )?;
         }
         "Install" => {
             trusted_tree(&layout.install)?;
-            trusted_tree(&layout.data)?;
+            with_context(validate_service_data(&layout.data), "Validate service data")?;
             if !layout.exe.is_file() {
                 return Err(invalid("Missing installed mousehop.exe"));
             }
@@ -920,8 +1158,53 @@ mod tests {
         protect_directory(&root.0, false).unwrap();
         let config = root.0.join("config.toml");
         let identity = root.0.join("identity.pem");
+        let old_log = root.0.join("service-2026-11-13-2728.log");
         fs::write(&config, "port = 4252").unwrap();
         fs::write(&identity, "existing secret").unwrap();
+        // Model a protected service log that denies the installer READ_CONTROL,
+        // including the access the owner would otherwise receive implicitly.
+        let security =
+            descriptor("O:BAG:BAD:P(D;;RC;;;OW)(D;;RC;;;BA)(A;;FA;;;SY)(A;;FA;;;BA)").unwrap();
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: security.0.0,
+            bInheritHandle: false.into(),
+        };
+        let old_contents = "old service log";
+        unsafe {
+            use std::{io::Write, os::windows::io::FromRawHandle};
+            use windows::Win32::Storage::FileSystem::{CREATE_NEW, FILE_WRITE_DATA};
+
+            let handle = CreateFileW(
+                PCWSTR(path_wide(&old_log).as_ptr()),
+                FILE_WRITE_DATA.0,
+                FILE_SHARE_READ,
+                Some(&attributes),
+                CREATE_NEW,
+                Default::default(),
+                None,
+            )
+            .unwrap();
+            fs::File::from_raw_handle(handle.0)
+                .write_all(old_contents.as_bytes())
+                .unwrap();
+
+            let mut owner = PSID::default();
+            let mut raw = PSECURITY_DESCRIPTOR::default();
+            let result = GetNamedSecurityInfoW(
+                PCWSTR(path_wide(&old_log).as_ptr()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                None,
+                None,
+                &mut raw,
+            );
+            let _descriptor = Descriptor(raw);
+            assert_eq!(result, ERROR_ACCESS_DENIED);
+        }
+        trusted_tree(&root.0).unwrap();
         assert_eq!(users_rights(&config), 0);
         protect_identity(&identity).unwrap();
         protect_directory(&root.0, true).unwrap();
@@ -946,14 +1229,46 @@ mod tests {
         }
         assert_eq!(users_rights(&identity), 0);
         assert_eq!(fs::read_to_string(&identity).unwrap(), "existing secret");
-        trusted_tree(&root.0).unwrap();
+        assert_eq!(fs::read_to_string(&old_log).unwrap(), old_contents);
+        assert!(validate_service_data(&root.0).unwrap());
         protect_identity(&identity).unwrap();
-        protect_directory(&root.0, true).unwrap();
+        protect_service_data(&root.0).unwrap();
         assert_eq!(
             users_rights(&identity),
             0,
             "A second upgrade must preserve key privacy"
         );
+
+        let expired_log = root.0.join("service-2000-01-01-2728.log");
+        fs::write(&expired_log, "archived log").unwrap();
+        let writable = descriptor("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FW;;;BU)").unwrap();
+        let mut acl = std::ptr::null_mut();
+        unsafe {
+            GetSecurityDescriptorDacl(writable.0, &mut false.into(), &mut acl, &mut false.into())
+                .unwrap();
+            SetNamedSecurityInfoW(
+                PCWSTR(path_wide(&expired_log).as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(acl),
+                None,
+            )
+            .ok()
+            .unwrap();
+        }
+        assert!(trusted_tree(&root.0).is_err());
+        assert!(validate_service_data(&root.0).unwrap());
+        protect_service_data(&root.0).unwrap();
+        assert_eq!(fs::read_to_string(&expired_log).unwrap(), "archived log");
+        assert_ne!(users_rights(&expired_log) & 2, 0);
+        let recent_log = root.0.join(format!(
+            "service-{}-2728.log",
+            time::OffsetDateTime::now_utc().date()
+        ));
+        fs::rename(&expired_log, &recent_log).unwrap();
+        assert!(validate_service_data(&root.0).is_err());
     }
 
     #[test]

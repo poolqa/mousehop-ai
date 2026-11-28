@@ -2430,6 +2430,7 @@ name = "mousehop-installer"
 version = "0.18.0"
 dependencies = [
  "sha2",
+ "time",
  "toml 0.8.23",
  "windows 0.61.3",
 ]
