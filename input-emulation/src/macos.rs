@@ -137,7 +137,7 @@ pub(crate) struct MacOSEmulation {
     /// Exact physical source keys behind the aggregate modifier mask. macOS
     /// exposes left/right key codes independently, so releasing one side must
     /// not clear Shift/Control/Option/Command while its peer remains held.
-    physical_modifiers: Cell<PhysicalModifiers>,
+    physical_modifiers: Rc<Cell<PhysicalModifiers>>,
     /// IOPMAssertionID returned by the most recent
     /// `IOPMAssertionDeclareUserActivity` call, kept for re-use within
     /// the system's 5-second coalesce window. Without this, a CGEvent
@@ -230,7 +230,7 @@ impl MacOSEmulation {
             modifier_state: Rc::new(Cell::new(XMods::empty())),
             last_control_release: None,
             last_space_release: None,
-            physical_modifiers: Cell::new(PhysicalModifiers::empty()),
+            physical_modifiers: Rc::new(Cell::new(PhysicalModifiers::empty())),
             user_activity_assertion: Cell::new(0),
             display_union_cache: Cell::new(None),
         })
@@ -242,9 +242,10 @@ impl MacOSEmulation {
         }
         let event_source = self.event_source.clone();
         let modifiers = self.modifier_state.get();
+        let physical = self.physical_modifiers.get();
         let (done_tx, done_rx) = oneshot::channel();
         tokio::task::spawn_local(async move {
-            post_input_source_shortcut(event_source, modifiers).await;
+            post_input_source_shortcut(event_source, modifiers, physical).await;
             let _ = done_tx.send(());
         });
         Some(done_rx)
@@ -365,7 +366,7 @@ impl MacOSEmulation {
             self.event_source.clone(),
             key,
             1,
-            modifiers,
+            modifier_flags(modifiers, self.physical_modifiers.get()),
             false,
             force_quartz,
         );
@@ -376,6 +377,7 @@ impl MacOSEmulation {
         // repeat task
         let event_source = self.event_source.clone();
         let modifiers = self.modifier_state.clone();
+        let physical = self.physical_modifiers.clone();
         let repeat_task = tokio::task::spawn_local(async move {
             tokio::time::sleep(repeat_delay).await;
             loop {
@@ -383,7 +385,7 @@ impl MacOSEmulation {
                     event_source.clone(),
                     key,
                     1,
-                    modifiers.get(),
+                    modifier_flags(modifiers.get(), physical.get()),
                     true,
                     force_quartz,
                 );
@@ -404,7 +406,7 @@ impl MacOSEmulation {
                 self.event_source.clone(),
                 key,
                 0,
-                self.modifier_state.get(),
+                modifier_flags(self.modifier_state.get(), self.physical_modifiers.get()),
                 false,
                 self.quartz_modified_keys.contains(&key),
             );
@@ -422,7 +424,7 @@ impl MacOSEmulation {
                 self.event_source.clone(),
                 key,
                 0,
-                self.modifier_state.get(),
+                modifier_flags(self.modifier_state.get(), self.physical_modifiers.get()),
                 false,
                 self.quartz_modified_keys.contains(&key),
             );
@@ -653,34 +655,45 @@ fn post_hid_key(key: u16, key_down: bool, repeat: bool, flags: u32) -> i32 {
     }
 }
 
-async fn post_input_source_shortcut(event_source: CGEventSource, modifiers: XMods) {
+async fn post_input_source_shortcut(
+    event_source: CGEventSource,
+    modifiers: XMods,
+    physical: PhysicalModifiers,
+) {
     const MAC_LEFT_CONTROL_KEYCODE: CGKeyCode = 0x3b;
     const MAC_SPACE_KEYCODE: CGKeyCode = 0x31;
     const SHORTCUT_HOLD: Duration = Duration::from_millis(30);
 
     let control_was_down = modifiers.contains(XMods::ControlMask);
     let shortcut_modifiers = modifiers | XMods::ControlMask;
+    let mut shortcut_physical = physical;
     if !control_was_down {
+        shortcut_physical.insert(PhysicalModifiers::LEFT_CONTROL);
         modifier_key_event(
             event_source.clone(),
             MAC_LEFT_CONTROL_KEYCODE,
             1,
             shortcut_modifiers,
-            PhysicalModifiers::LEFT_CONTROL,
+            shortcut_physical,
         );
     }
-    key_event(
+    let shortcut_flags = modifier_flags(shortcut_modifiers, shortcut_physical);
+    post_key_event(
         event_source.clone(),
         MAC_SPACE_KEYCODE,
         1,
-        shortcut_modifiers,
+        shortcut_flags,
+        false,
+        false,
     );
     tokio::time::sleep(SHORTCUT_HOLD).await;
-    key_event(
+    post_key_event(
         event_source.clone(),
         MAC_SPACE_KEYCODE,
         0,
-        shortcut_modifiers,
+        shortcut_flags,
+        false,
+        false,
     );
     if !control_was_down {
         tokio::time::sleep(INPUT_SOURCE_KEY_UP_GAP).await;
@@ -689,26 +702,22 @@ async fn post_input_source_shortcut(event_source: CGEventSource, modifiers: XMod
             MAC_LEFT_CONTROL_KEYCODE,
             0,
             modifiers,
-            PhysicalModifiers::empty(),
+            physical,
         );
     }
     log::trace!("posted stateless Control+Space input-source shortcut");
-}
-
-fn key_event(event_source: CGEventSource, key: u16, state: u8, modifiers: XMods) {
-    post_key_event(event_source, key, state, modifiers, false, false);
 }
 
 fn post_key_event(
     event_source: CGEventSource,
     key: u16,
     state: u8,
-    modifiers: XMods,
+    modifier_flags: CGEventFlags,
     autorepeat: bool,
     force_quartz: bool,
 ) {
     if uses_hid_ime_path(key) && !force_quartz {
-        let flags = to_cgevent_flags(modifiers).bits() as u32;
+        let flags = modifier_flags.bits() as u32;
         let result = post_hid_key(key, state != 0, autorepeat, flags);
         if result == 0 {
             log::trace!("HID key event: {key} {state}");
@@ -726,7 +735,7 @@ fn post_key_event(
             return;
         }
     };
-    event.set_flags(key_event_flags(key, modifiers, event.get_flags()));
+    event.set_flags(key_event_flags(key, modifier_flags, event.get_flags()));
     event.set_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT, autorepeat as i64);
     event.set_integer_value_field(
         EventField::EVENT_SOURCE_USER_DATA,
@@ -738,7 +747,7 @@ fn post_key_event(
 
 fn key_event_flags(
     key: CGKeyCode,
-    modifiers: XMods,
+    modifier_flags: CGEventFlags,
     intrinsic_flags: CGEventFlags,
 ) -> CGEventFlags {
     // `set_flags` replaces the complete Quartz flag word. Replace only the
@@ -755,7 +764,7 @@ fn key_event_flags(
         | CGEventFlags::CGEventFlagNumericPad.bits()
         | CGEventFlags::CGEventFlagSecondaryFn.bits();
     let mut flags = CGEventFlags::from_bits_retain(
-        (intrinsic_flags.bits() & !modifier_bits) | to_cgevent_flags(modifiers).bits(),
+        (intrinsic_flags.bits() & !modifier_bits) | modifier_flags.bits(),
     );
     if is_arrow_keycode(key) {
         flags |= CGEventFlags::CGEventFlagNumericPad | CGEventFlags::CGEventFlagSecondaryFn;
@@ -782,7 +791,11 @@ fn modifier_key_event(
         return;
     };
     event.set_type(CGEventType::FlagsChanged);
-    event.set_flags(modifier_flags(modifiers, physical));
+    event.set_flags(key_event_flags(
+        key,
+        modifier_flags(modifiers, physical),
+        event.get_flags(),
+    ));
     event.set_integer_value_field(
         EventField::EVENT_SOURCE_USER_DATA,
         input_event::MACOS_INPUT_EVENT_TAG,
@@ -803,7 +816,7 @@ async fn wait_for_shortcut_key_up_gap(previous_release: Option<Instant>) {
 
 fn modifier_flags(modifiers: XMods, physical: PhysicalModifiers) -> CGEventFlags {
     let mut bits = to_cgevent_flags(modifiers).bits();
-    // NX device-dependent bits distinguish left/right keys on FlagsChanged.
+    // NX device-dependent bits identify which side of each modifier is held.
     for (side, bit) in [
         (PhysicalModifiers::LEFT_CONTROL, 0x0001),
         (PhysicalModifiers::LEFT_SHIFT, 0x0002),
@@ -1469,8 +1482,8 @@ bitflags! {
 mod tests {
     use super::{
         PhysicalModifiers, XMods, button_event_spec, commit_button_state, has_shortcut_modifier,
-        is_caps_lock, key_event_flags, macos_keycode, macos_locked_modifiers, set_modifiers,
-        union_to_global, update_modifiers, uses_hid_ime_path,
+        is_caps_lock, key_event_flags, macos_keycode, macos_locked_modifiers, modifier_flags,
+        set_modifiers, union_to_global, update_modifiers, uses_hid_ime_path,
     };
     use core_graphics::event::CGEventFlags;
     use input_event::{
@@ -1494,7 +1507,7 @@ mod tests {
 
     #[test]
     fn flags_identify_the_remaining_right_command() {
-        let flags = super::modifier_flags(XMods::Mod4Mask, PhysicalModifiers::RIGHT_COMMAND);
+        let flags = modifier_flags(XMods::Mod4Mask, PhysicalModifiers::RIGHT_COMMAND);
         assert_ne!(flags.bits() & 0x10, 0);
         assert_eq!(flags.bits() & 0x8, 0);
         assert!(flags.contains(CGEventFlags::CGEventFlagCommand));
@@ -1552,7 +1565,7 @@ mod tests {
     #[test]
     fn arrow_events_keep_the_flags_required_for_text_candidate_navigation() {
         for key in 0x7b..=0x7e {
-            let flags = key_event_flags(key, XMods::ShiftMask, CGEventFlags::empty());
+            let flags = key_event_flags(key, CGEventFlags::CGEventFlagShift, CGEventFlags::empty());
             assert!(flags.contains(CGEventFlags::CGEventFlagShift));
             assert!(flags.contains(CGEventFlags::CGEventFlagNumericPad));
             assert!(flags.contains(CGEventFlags::CGEventFlagSecondaryFn));
@@ -1564,10 +1577,65 @@ mod tests {
         let inherited = CGEventFlags::CGEventFlagNumericPad
             | CGEventFlags::CGEventFlagSecondaryFn
             | CGEventFlags::from_bits_retain(0x2000_0000);
-        let flags = key_event_flags(0x00, XMods::empty(), inherited);
+        let flags = key_event_flags(0x00, CGEventFlags::empty(), inherited);
         assert!(!flags.contains(CGEventFlags::CGEventFlagNumericPad));
         assert!(!flags.contains(CGEventFlags::CGEventFlagSecondaryFn));
         assert_eq!(flags.bits() & 0x2000_0000, 0x2000_0000);
+    }
+
+    #[test]
+    fn shortcut_letters_carry_the_held_shift_or_control_side() {
+        for (modifier, letter, aggregate_flag, side_flag, opposite_flag) in [
+            (
+                KeyLeftShift,
+                Linux::KeyA,
+                CGEventFlags::CGEventFlagShift,
+                0x0002,
+                0x0004,
+            ),
+            (
+                KeyRightShift,
+                Linux::KeyA,
+                CGEventFlags::CGEventFlagShift,
+                0x0004,
+                0x0002,
+            ),
+            (
+                KeyLeftCtrl,
+                Linux::KeyV,
+                CGEventFlags::CGEventFlagControl,
+                0x0001,
+                0x2000,
+            ),
+            (
+                KeyRightCtrl,
+                Linux::KeyV,
+                CGEventFlags::CGEventFlagControl,
+                0x2000,
+                0x0001,
+            ),
+        ] {
+            let physical = Cell::new(PhysicalModifiers::empty());
+            let modifiers = Cell::new(XMods::empty());
+            let letter = macos_keycode(letter as u32).expect("letter mapping");
+            let inherited = CGEventFlags::from_bits_retain(opposite_flag);
+
+            assert!(update_modifiers(&physical, &modifiers, modifier as u32, 1));
+            let held = modifier_flags(modifiers.get(), physical.get());
+            let flags = key_event_flags(letter, held, inherited);
+            assert_eq!(
+                flags.bits(),
+                aggregate_flag.bits() | side_flag,
+                "{modifier:?}"
+            );
+
+            assert!(update_modifiers(&physical, &modifiers, modifier as u32, 0));
+            let released = modifier_flags(modifiers.get(), physical.get());
+            assert!(
+                key_event_flags(letter, released, flags).is_empty(),
+                "{modifier:?}"
+            );
+        }
     }
 
     #[test]
@@ -1627,7 +1695,7 @@ mod tests {
         ] {
             let key = macos_keycode(linux_key as u32).expect("keypad mapping");
             assert!(!uses_hid_ime_path(key), "{linux_key:?}");
-            let flags = key_event_flags(key, XMods::empty(), CGEventFlags::empty());
+            let flags = key_event_flags(key, CGEventFlags::empty(), CGEventFlags::empty());
             assert!(
                 flags.contains(CGEventFlags::CGEventFlagNumericPad),
                 "{linux_key:?}"
@@ -1637,7 +1705,11 @@ mod tests {
 
         let letter = macos_keycode(Linux::KeyA as u32).expect("letter mapping");
         assert!(uses_hid_ime_path(letter));
-        let flags = key_event_flags(letter, XMods::empty(), CGEventFlags::CGEventFlagNumericPad);
+        let flags = key_event_flags(
+            letter,
+            CGEventFlags::empty(),
+            CGEventFlags::CGEventFlagNumericPad,
+        );
         assert!(!flags.contains(CGEventFlags::CGEventFlagNumericPad));
     }
 
