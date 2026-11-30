@@ -357,12 +357,20 @@ impl MacOSEmulation {
         if let Some(button_number) = spec.button_number {
             event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, button_number);
         }
+        self.post_pointer_event(&event);
+        true
+    }
+
+    fn post_pointer_event(&self, event: &CGEvent) {
+        event.set_flags(pointer_event_flags(
+            modifier_flags(self.modifier_state.get(), self.physical_modifiers.get()),
+            event.get_flags(),
+        ));
         event.set_integer_value_field(
             EventField::EVENT_SOURCE_USER_DATA,
             input_event::MACOS_INPUT_EVENT_TAG,
         );
         event.post(CGEventTapLocation::HID);
-        true
     }
 
     fn release_tracked_buttons(&mut self) {
@@ -814,6 +822,25 @@ fn key_event_flags(
     flags
 }
 
+fn pointer_event_flags(
+    modifier_flags: CGEventFlags,
+    intrinsic_flags: CGEventFlags,
+) -> CGEventFlags {
+    // A pointer event can be created before Quartz applies a posted key-up.
+    // Reposting those inherited bits can restore an already released modifier.
+    const SIDE_MODIFIER_BITS: u64 = 0x0000_207f;
+    let held_modifier_bits = (CGEventFlags::CGEventFlagShift
+        | CGEventFlags::CGEventFlagControl
+        | CGEventFlags::CGEventFlagAlternate
+        | CGEventFlags::CGEventFlagCommand)
+        .bits()
+        | SIDE_MODIFIER_BITS;
+    CGEventFlags::from_bits_retain(
+        (intrinsic_flags.bits() & !held_modifier_bits)
+            | (modifier_flags.bits() & held_modifier_bits),
+    )
+}
+
 fn is_arrow_keycode(key: CGKeyCode) -> bool {
     // kVK_LeftArrow, kVK_RightArrow, kVK_DownArrow, kVK_UpArrow.
     matches!(key, 0x7b..=0x7e)
@@ -1027,11 +1054,7 @@ impl Emulation for MacOSEmulation {
                                 i64::from(event_number),
                             );
                         }
-                        event.set_integer_value_field(
-                            EventField::EVENT_SOURCE_USER_DATA,
-                            input_event::MACOS_INPUT_EVENT_TAG,
-                        );
-                        event.post(CGEventTapLocation::HID);
+                        self.post_pointer_event(&event);
                     }
                     PointerEvent::Button {
                         time: _,
@@ -1095,11 +1118,7 @@ impl Emulation for MacOSEmulation {
                                 return Ok(());
                             }
                         };
-                        event.set_integer_value_field(
-                            EventField::EVENT_SOURCE_USER_DATA,
-                            input_event::MACOS_INPUT_EVENT_TAG,
-                        );
-                        event.post(CGEventTapLocation::HID);
+                        self.post_pointer_event(&event);
                     }
                     PointerEvent::AxisDiscrete120 { axis, value } => {
                         const LINES_PER_STEP: i32 = 3;
@@ -1125,11 +1144,7 @@ impl Emulation for MacOSEmulation {
                                 return Ok(());
                             }
                         };
-                        event.set_integer_value_field(
-                            EventField::EVENT_SOURCE_USER_DATA,
-                            input_event::MACOS_INPUT_EVENT_TAG,
-                        );
-                        event.post(CGEventTapLocation::HID);
+                        self.post_pointer_event(&event);
                     }
                 }
 
@@ -1541,8 +1556,8 @@ mod tests {
     use super::{
         PhysicalModifiers, XMods, button_event_spec, commit_button_state, has_shortcut_modifier,
         is_caps_lock, key_event_flags, macos_keycode, macos_locked_modifiers, modifier_flags,
-        next_mouse_event_number, set_modifiers, union_to_global, update_modifiers,
-        uses_hid_ime_path,
+        next_mouse_event_number, pointer_event_flags, set_modifiers, union_to_global,
+        update_modifiers, uses_hid_ime_path,
     };
     use core_graphics::event::CGEventFlags;
     use input_event::{
@@ -1570,6 +1585,21 @@ mod tests {
         assert_ne!(flags.bits() & 0x10, 0);
         assert_eq!(flags.bits() & 0x8, 0);
         assert!(flags.contains(CGEventFlags::CGEventFlagCommand));
+    }
+
+    #[test]
+    fn pointer_events_use_current_modifiers_even_when_quartz_inherits_old_flags() {
+        let intrinsic =
+            CGEventFlags::from_bits_retain(0x2000_0000) | CGEventFlags::CGEventFlagAlphaShift;
+        let left_command = modifier_flags(XMods::Mod4Mask, PhysicalModifiers::LEFT_COMMAND);
+        let right_command = modifier_flags(XMods::Mod4Mask, PhysicalModifiers::RIGHT_COMMAND);
+        let stale = intrinsic | left_command;
+
+        assert_eq!(
+            pointer_event_flags(right_command, stale),
+            intrinsic | right_command
+        );
+        assert_eq!(pointer_event_flags(CGEventFlags::empty(), stale), intrinsic);
     }
 
     #[test]
