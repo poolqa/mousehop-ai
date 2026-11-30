@@ -451,9 +451,13 @@ be updated with the runtime. Remote protocol serialization is unchanged.
 
 Pausing releases capture and all emulated handles, invalidates file offers and
 cancels transfers. In-flight clipboard receive tasks carry an epoch so they cannot
-publish after a pause. Quitting an installed app keeps Core's control endpoint
-alive but sharing idle; a protected volatile registry value retains intentional
-pause/stop across service crashes and is discarded by Windows at reboot.
+publish after a pause. Quitting an installed app closes Core's control endpoint
+and stops its desktop Worker; only the SCM service stays resident. A protected
+volatile registry value retains intentional pause/stop across service crashes
+and is discarded by Windows at reboot. The supervisor never restarts a stopped
+session until a deliberate application launch signals its fixed startup event.
+Interactive users may signal that event without elevation; its ACL grants only
+event-modify access, with no ability to select executable paths or tokens.
 
 The installer fixes the binary location under Program Files, quotes the SCM
 image path, creates protected ProgramData state, rejects reparse points and
@@ -610,9 +614,11 @@ the Agent also reaps its GUI children, with forced cleanup after a three-second
 grace period. Closing Settings alone continues to leave sharing running.
 
 On Windows, tray Quit closes Settings and transfer windows in both installed and
-portable mode. The installed service remains resident with sharing stopped, but
-its terminal state is broadcast before another IPC request is handled. The Agent
+portable mode. The installed service remains resident while Core and Worker
+exit; its terminal state is broadcast before another IPC request is handled. The Agent
 reaps its UI helpers and terminates unresponsive helpers after the grace period.
+The Service honors the stopped state instead of treating the Core exit as a
+crash. Opening Mousehop again explicitly resumes session supervision.
 
 Windows Settings connection failures: pipe error 231 is a busy endpoint, not an
 absent runtime. Busy/denied endpoints never bootstrap another Agent or Core.

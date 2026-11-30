@@ -47,6 +47,7 @@ use windows::{
 static STOP: AtomicBool = AtomicBool::new(false);
 static STATUS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 const TICK: Duration = Duration::from_millis(250);
+const APPLICATION_START_EVENT: &str = r"Global\Mousehop.ApplicationStart";
 
 pub fn worker_mode() -> bool {
     std::env::args().any(|arg| arg == "windows-worker")
@@ -86,6 +87,15 @@ pub fn ensure_running() -> io::Result<()> {
             let mut status = SERVICE_STATUS::default();
             QueryServiceStatus(service.0, &mut status)?;
             if status.dwCurrentState == SERVICE_RUNNING {
+                // Only a deliberate app launch wakes an intentionally exited
+                // session. Interactive users may signal this fixed request,
+                // but cannot choose an executable, token or desktop.
+                let event = Handle(OpenEventW(
+                    SYNCHRONIZATION_ACCESS_RIGHTS(0x0002),
+                    false,
+                    PCWSTR(wide(APPLICATION_START_EVENT).as_ptr()),
+                )?);
+                SetEvent(event.0)?;
                 return Ok(());
             }
             if status.dwCurrentState == SERVICE_STOPPED && !requested_start {
@@ -290,7 +300,11 @@ fn event_name(kind: &str, session: u32) -> String {
 }
 
 fn new_event(name: &str) -> io::Result<Handle> {
-    let descriptor = SecurityDescriptor::new("D:P(A;;GA;;;SY)(A;;GA;;;BA)")?;
+    new_event_with_access(name, "D:P(A;;GA;;;SY)(A;;GA;;;BA)")
+}
+
+fn new_event_with_access(name: &str, access: &str) -> io::Result<Handle> {
+    let descriptor = SecurityDescriptor::new(access)?;
     unsafe {
         let event = Handle(CreateEventW(
             Some(&descriptor.attributes()),
@@ -414,9 +428,20 @@ fn supervise() -> io::Result<()> {
     ] {
         enable_privilege(&own_token, privilege)?;
     }
+    let start = new_event_with_access(
+        APPLICATION_START_EVENT,
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0002;;;IU)",
+    )?;
     let mut running: Option<(u32, Handle, Child)> = None;
     report(SERVICE_RUNNING, 0);
     while !STOP.load(Ordering::SeqCst) {
+        if signalled(&start) {
+            unsafe {
+                ResetEvent(start.0)?;
+            }
+            save_runtime_state(mousehop_ipc::RuntimeState::Running)?;
+            log::info!("Application start requested; enabling console-session supervision");
+        }
         let session = unsafe { WTSGetActiveConsoleSessionId() };
         if running
             .as_ref()
@@ -426,7 +451,10 @@ fn supervise() -> io::Result<()> {
                 child.stop(&event, 10000);
             }
         }
-        if running.is_none() && session != u32::MAX {
+        if running.is_none()
+            && session != u32::MAX
+            && runtime_state()? != mousehop_ipc::RuntimeState::Stopped
+        {
             let result = (|| {
                 let event = new_event(&event_name("SessionStop", session))?;
                 let token = session_token(session)?;

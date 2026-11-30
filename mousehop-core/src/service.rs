@@ -699,14 +699,10 @@ impl Service {
             FrontendRequest::Quit => {
                 log::info!("Application quit requested through local IPC");
                 self.set_sharing(false, true).await;
-                // Installed Windows keeps the service alive. Notify Settings
-                // immediately in both modes, before accepting another request.
+                // Flush Stopped to Settings before tearing down the session.
+                // The SCM supervisor remains alive and honors persisted intent.
                 self.handle_frontend_pending().await;
-                #[cfg(windows)]
-                let installed = mousehop_ipc::windows::service_mode();
-                #[cfg(not(windows))]
-                let installed = false;
-                self.exit_requested = !installed;
+                self.exit_requested = true;
             }
             FrontendRequest::RunningAppsReport(apps) => {
                 self.notify_frontend(FrontendEvent::RunningApps(apps))
