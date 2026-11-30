@@ -206,6 +206,15 @@ obligations. It retries only those releases on later input/snapshots and cleanup
 without blocking/retry loops or blanket resets of all system modifiers. Shared
 key tracking commits only after backend success; failed cleanup retains its keys.
 
+### macOS click and drag emulation
+
+Mousehop assigns a Quartz event number to each mouse-button press and reuses it
+through the drag and release. On macOS 27 an unnumbered synthetic click can
+reach a background window without activating it. To verify the fix, leave two
+apps visible on separate displays, move the forwarded pointer to the inactive
+app, then drag-select text in the content area. Check that it becomes the
+keyboard target and that the next forwarded copy updates the pasteboard.
+
 ### macOS Caps Lock
 
 Quartz-injected Caps Lock events do not reliably enter the hardware-only path

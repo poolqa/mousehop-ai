@@ -17,7 +17,7 @@ use input_event::{
 };
 use keycode::{KeyMap, KeyMapping};
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -116,8 +116,9 @@ pub(crate) struct MacOSEmulation {
     /// task prevents releasing an unrelated key from stopping the key that is
     /// actually repeating.
     repeat_key: Option<CGKeyCode>,
-    /// current state of the mouse buttons (tracked by evdev button code)
-    pressed_buttons: HashSet<u32>,
+    /// Quartz event number of each held mouse button, keyed by evdev button code.
+    pressed_buttons: HashMap<u32, u32>,
+    last_mouse_event_number: u32,
     /// Keys pressed with a shortcut modifier must use Quartz for their whole
     /// down/repeat/up sequence, even if the modifier is released first.
     quartz_modified_keys: HashSet<CGKeyCode>,
@@ -202,12 +203,34 @@ fn button_event_spec(button: u32, state: u32) -> Option<ButtonEventSpec> {
     })
 }
 
-fn commit_button_state(pressed: &mut HashSet<u32>, button: u32, state: u32) {
+fn commit_button_state(
+    pressed: &mut HashMap<u32, u32>,
+    button: u32,
+    state: u32,
+    event_number: u32,
+) {
     if state == 1 {
-        pressed.insert(button);
+        pressed.insert(button, event_number);
     } else {
         pressed.remove(&button);
     }
+}
+
+fn next_mouse_event_number(last: u32, system_count: u32) -> u32 {
+    last.max(system_count).checked_add(1).unwrap_or(1)
+}
+
+fn system_mouse_down_count() -> u32 {
+    [
+        CGEventType::LeftMouseDown,
+        CGEventType::RightMouseDown,
+        CGEventType::OtherMouseDown,
+    ]
+    .into_iter()
+    .map(|event_type| unsafe {
+        CGEventSourceCounterForEventType(CGEventSourceStateID::HIDSystemState, event_type)
+    })
+    .fold(0, u32::wrapping_add)
 }
 
 unsafe impl Send for MacOSEmulation {}
@@ -220,7 +243,8 @@ impl MacOSEmulation {
             .map_err(|_| MacOSEmulationCreationError::EventSourceCreation)?;
         Ok(Self {
             event_source,
-            pressed_buttons: HashSet::new(),
+            pressed_buttons: HashMap::new(),
+            last_mouse_event_number: 0,
             quartz_modified_keys: HashSet::new(),
             previous_button: None,
             previous_button_click: None,
@@ -304,7 +328,13 @@ impl MacOSEmulation {
     /// The caller commits `pressed_buttons` only after this succeeds, so a
     /// locked-session/event-creation failure cannot turn later motion into a
     /// phantom drag.
-    fn post_button_event(&self, button: u32, state: u32, click_state: i64) -> bool {
+    fn post_button_event(
+        &self,
+        button: u32,
+        state: u32,
+        click_state: i64,
+        event_number: u32,
+    ) -> bool {
         let Some(spec) = button_event_spec(button, state) else {
             log::warn!("invalid button event: {button},{state}");
             return false;
@@ -323,6 +353,7 @@ impl MacOSEmulation {
             return false;
         };
         event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_state);
+        event.set_integer_value_field(EventField::MOUSE_EVENT_NUMBER, i64::from(event_number));
         if let Some(button_number) = spec.button_number {
             event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, button_number);
         }
@@ -335,10 +366,15 @@ impl MacOSEmulation {
     }
 
     fn release_tracked_buttons(&mut self) {
-        let mut pressed = self.pressed_buttons.iter().copied().collect::<Vec<_>>();
+        let mut pressed = self.pressed_buttons.keys().copied().collect::<Vec<_>>();
         pressed.sort_unstable();
         for button in pressed {
-            if !self.post_button_event(button, 0, self.button_click_state) {
+            if !self.post_button_event(
+                button,
+                0,
+                self.button_click_state,
+                self.pressed_buttons[&button],
+            ) {
                 log::warn!("unable to synthesize release for stuck mouse button {button}");
             }
         }
@@ -497,6 +533,10 @@ fn request_input_control_permission() -> bool {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGPreflightPostEventAccess() -> bool;
+    fn CGEventSourceCounterForEventType(
+        state: CGEventSourceStateID,
+        event_type: CGEventType,
+    ) -> u32;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -963,12 +1003,10 @@ impl Emulation for MacOSEmulation {
 
                         // If any button is held, emit a drag event for it;
                         // otherwise emit a normal mouse-moved event.
-                        let event_type = self
-                            .pressed_buttons
-                            .iter()
-                            .next()
-                            .map(|&btn| drag_event_type(btn))
-                            .unwrap_or(CGEventType::MouseMoved);
+                        let drag = self.pressed_buttons.iter().next();
+                        let event_type = drag.map_or(CGEventType::MouseMoved, |(&button, _)| {
+                            drag_event_type(button)
+                        });
                         let event = match CGEvent::new_mouse_event(
                             self.event_source.clone(),
                             event_type,
@@ -983,6 +1021,12 @@ impl Emulation for MacOSEmulation {
                         };
                         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx as i64);
                         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy as i64);
+                        if let Some((_, &event_number)) = drag {
+                            event.set_integer_value_field(
+                                EventField::MOUSE_EVENT_NUMBER,
+                                i64::from(event_number),
+                            );
+                        }
                         event.set_integer_value_field(
                             EventField::EVENT_SOURCE_USER_DATA,
                             input_event::MACOS_INPUT_EVENT_TAG,
@@ -995,15 +1039,29 @@ impl Emulation for MacOSEmulation {
                         state,
                     } => {
                         let click_state = self.next_button_click_state(button, state);
-                        if !self.post_button_event(button, state, click_state) {
+                        // macOS 27 needs a current, nonzero event number to
+                        // activate a background window from a synthetic click.
+                        let event_number = if state == 1 {
+                            next_mouse_event_number(
+                                self.last_mouse_event_number,
+                                system_mouse_down_count(),
+                            )
+                        } else {
+                            self.pressed_buttons
+                                .get(&button)
+                                .copied()
+                                .unwrap_or_default()
+                        };
+                        if !self.post_button_event(button, state, click_state, event_number) {
                             return Ok(());
                         }
 
                         // Commit state only after CoreGraphics accepted the
                         // event creation/post path. In particular, secure-input
                         // failures must not leave phantom drag or click state.
-                        commit_button_state(&mut self.pressed_buttons, button, state);
+                        commit_button_state(&mut self.pressed_buttons, button, state, event_number);
                         if state == 1 {
+                            self.last_mouse_event_number = event_number;
                             self.button_click_state = click_state;
                             self.previous_button = Some(button);
                             self.previous_button_click = Some(Instant::now());
@@ -1483,7 +1541,8 @@ mod tests {
     use super::{
         PhysicalModifiers, XMods, button_event_spec, commit_button_state, has_shortcut_modifier,
         is_caps_lock, key_event_flags, macos_keycode, macos_locked_modifiers, modifier_flags,
-        set_modifiers, union_to_global, update_modifiers, uses_hid_ime_path,
+        next_mouse_event_number, set_modifiers, union_to_global, update_modifiers,
+        uses_hid_ime_path,
     };
     use core_graphics::event::CGEventFlags;
     use input_event::{
@@ -1494,7 +1553,7 @@ mod tests {
         },
     };
     use std::cell::Cell;
-    use std::collections::HashSet;
+    use std::collections::HashMap;
 
     #[test]
     fn command_snapshot_release_has_a_command_keycode() {
@@ -1804,12 +1863,20 @@ mod tests {
 
     #[test]
     fn button_tracking_commits_down_and_up_independently() {
-        let mut pressed = HashSet::new();
-        commit_button_state(&mut pressed, BTN_LEFT, 1);
-        commit_button_state(&mut pressed, BTN_RIGHT, 1);
-        commit_button_state(&mut pressed, BTN_LEFT, 0);
+        let mut pressed = HashMap::new();
+        let left = next_mouse_event_number(0, 3948);
+        commit_button_state(&mut pressed, BTN_LEFT, 1, left);
+        let right = next_mouse_event_number(left, 3948);
+        commit_button_state(&mut pressed, BTN_RIGHT, 1, right);
 
-        assert_eq!(pressed, HashSet::from([BTN_RIGHT]));
+        assert_eq!(left, 3949);
+        assert_eq!(right, 3950);
+        assert_eq!(pressed[&BTN_LEFT], left);
+        let left_up = pressed[&BTN_LEFT];
+        commit_button_state(&mut pressed, BTN_LEFT, 0, left_up);
+        assert_eq!(pressed, HashMap::from([(BTN_RIGHT, right)]));
+        assert_eq!(next_mouse_event_number(right, 4000), 4001);
+        assert_eq!(next_mouse_event_number(u32::MAX, 4000), 1);
     }
 
     #[test]
