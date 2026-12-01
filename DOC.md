@@ -1,5 +1,25 @@
 # General Software Architecture
 
+## Display wake before Windows-to-Mac handover
+
+macOS peers advertise `CAP_DISPLAY_WAKE` (bit 6). On a Windows edge crossing,
+the sender first sends `WakeDisplay` using the pending atomic-handover serial.
+The authenticated Mac listener requests display wake through IOKit independently
+of keyboard/pointer injection, and replies with `WakeDisplayAck` only if the
+power request succeeds. This acknowledgement confirms API acceptance, not that
+the screen has physically finished lighting up. Only then does the sender send
+its normal Enter and wait for the ordinary handover acknowledgement before
+forwarding buffered input. Wake retries retain the same session and serial;
+stale/duplicate acknowledgements cannot grant ownership. An unanswered wake
+times out after three seconds and returns input to Windows.
+
+The wake request never types a key, moves the cursor, unlocks macOS, or clears
+input-security gates. Paused sharing rejects it. It requires a running Mac
+runtime and network connection; it does not wake a sleeping CPU or replace
+Wake-on-LAN. Both ends need this version for the two-phase flow. Older peers
+keep their existing handover behavior. New event tags are appended and
+capability-negotiated; existing wire formats remain unchanged.
+
 ## Clipboard transfer architecture
 
 Clipboard v1 remains the active compatibility path: UTF-8 text up to 4 KiB is

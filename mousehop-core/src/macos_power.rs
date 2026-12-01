@@ -45,6 +45,12 @@ pub(crate) struct UserActivity {
 }
 
 impl UserActivity {
+    /// Power-only wake for a remote entry request. No pointer/key event is
+    /// posted, and capture/emulation ownership and lock state are untouched.
+    pub(crate) fn wake_display(&mut self) -> bool {
+        self.declare_power_user_activity()
+    }
+
     pub(crate) fn start(&mut self) {
         self.active = true;
         self.pulse();
@@ -83,7 +89,7 @@ impl UserActivity {
         }
     }
 
-    fn declare_power_user_activity(&mut self) {
+    fn declare_power_user_activity(&mut self) -> bool {
         let reason = unsafe {
             CFStringCreateWithCString(
                 std::ptr::null(),
@@ -93,7 +99,7 @@ impl UserActivity {
         };
         if reason.is_null() {
             log::warn!("macos_power: could not create user-activity description");
-            return;
+            return false;
         }
 
         let result = unsafe {
@@ -109,6 +115,7 @@ impl UserActivity {
             log::warn!("macos_power: could not declare user activity ({result:#x})");
             self.assertion_id = 0;
         }
+        result == K_IO_RETURN_SUCCESS
     }
 }
 

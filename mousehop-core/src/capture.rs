@@ -661,6 +661,8 @@ struct PendingHandover {
     /// peers carry it inside `enter`, so this is `None` for them.
     legacy_cursor: Option<ProtoEvent>,
     transactional: bool,
+    wake_pending: bool,
+    wake_started: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -670,7 +672,34 @@ struct PendingCross {
 }
 
 impl PendingHandover {
+    fn accept_wake_ack(
+        &mut self,
+        handle: CaptureHandle,
+        session: ConnectionSession,
+        serial: u32,
+    ) -> bool {
+        if !self.wake_pending || !self.matches(handle, session, serial) {
+            return false;
+        }
+        self.wake_pending = false;
+        true
+    }
+
+    fn request(&self) -> ProtoEvent {
+        if self.wake_pending {
+            ProtoEvent::WakeDisplay {
+                serial: self.serial,
+            }
+        } else {
+            self.enter.clone()
+        }
+    }
+
     fn accepts_ack(&self, handle: CaptureHandle, session: ConnectionSession, serial: u32) -> bool {
+        !self.wake_pending && self.matches(handle, session, serial)
+    }
+
+    fn matches(&self, handle: CaptureHandle, session: ConnectionSession, serial: u32) -> bool {
         self.handle == handle && self.session == session && self.serial == serial
     }
 }
@@ -895,9 +924,13 @@ impl CaptureTask {
         let Some(pending) = self.pending_handover.clone() else {
             return true;
         };
+        if pending.wake_pending && pending.wake_started.elapsed() >= Duration::from_secs(3) {
+            log::warn!("Display wake timed out; returning input to the local host");
+            return false;
+        }
         if let Err(e) = self
             .conn
-            .send_on_session(pending.enter, pending.handle, pending.session)
+            .send_on_session(pending.request(), pending.handle, pending.session)
             .await
         {
             log::warn!(
@@ -908,7 +941,7 @@ impl CaptureTask {
             );
             return false;
         }
-        if let Some(cursor) = pending.legacy_cursor {
+        if let Some(cursor) = pending.legacy_cursor.filter(|_| !pending.wake_pending) {
             if let Err(e) = self
                 .conn
                 .send_on_session(cursor, pending.handle, pending.session)
@@ -1179,6 +1212,15 @@ impl CaptureTask {
                     }
 
                     match event {
+                        ProtoEvent::WakeDisplayAck { serial } => {
+                            if let Some(pending) = self.pending_handover.as_mut() {
+                                if pending.accept_wake_ack(handle, session, serial) {
+                                    // Send Enter only after the independent power request
+                                    // was accepted. Ordinary retry handles a lost Enter/Ack.
+                                    let _ = self.retry_pending_handover().await;
+                                }
+                            }
+                        }
                         ProtoEvent::Ack(serial) => {
                             let completed = self.state == State::WaitingForAck
                                 && self.active_client == Some(handle)
@@ -1778,8 +1820,18 @@ impl CaptureTask {
                     enter: enter.clone(),
                     legacy_cursor,
                     transactional: supports_transactional,
+                    wake_started: Instant::now(),
+                    wake_pending: cfg!(windows)
+                        && supports_atomic
+                        && self
+                            .peer_capabilities
+                            .get(&(handle, session))
+                            .is_some_and(|caps| caps & mousehop_proto::CAP_DISPLAY_WAKE != 0),
                 });
-                (enter, None)
+                (
+                    self.pending_handover.as_ref().expect("just set").request(),
+                    None,
+                )
             }
             CaptureEvent::Input(e) => match self.state {
                 // Preserve raw input until acknowledgement, while retaining
@@ -1800,7 +1852,7 @@ impl CaptureTask {
                         self.release_capture(capture).await?;
                         return Ok(());
                     };
-                    (pending.enter.clone(), None)
+                    (pending.request(), None)
                 }
                 State::Sending => {
                     let mapper_before = self.command_ctrl_mapper.clone();
@@ -2291,7 +2343,7 @@ mod command_ctrl_tests {
 
     #[test]
     fn handover_ack_requires_exact_handle_session_and_serial() {
-        let pending = PendingHandover {
+        let mut pending = PendingHandover {
             handle: 7,
             session: 11,
             serial: 29,
@@ -2302,6 +2354,8 @@ mod command_ctrl_tests {
             },
             legacy_cursor: None,
             transactional: false,
+            wake_pending: false,
+            wake_started: Instant::now(),
         };
 
         assert!(pending.accepts_ack(7, 11, 29));
@@ -2309,6 +2363,28 @@ mod command_ctrl_tests {
         assert!(!pending.accepts_ack(7, 12, 29));
         assert!(!pending.accepts_ack(7, 11, 28));
         assert!(!pending.accepts_ack(7, 11, 0));
+        pending.wake_pending = true;
+        assert!(matches!(
+            pending.request(),
+            ProtoEvent::WakeDisplay { serial: 29 }
+        ));
+        assert!(
+            !pending.accepts_ack(7, 11, 29),
+            "handover cannot finish before wake acknowledgement"
+        );
+        assert!(!pending.accept_wake_ack(7, 12, 29));
+        assert!(!pending.accept_wake_ack(8, 11, 29));
+        assert!(!pending.accept_wake_ack(7, 11, 28));
+        assert!(pending.accept_wake_ack(7, 11, 29));
+        assert!(
+            !pending.accept_wake_ack(7, 11, 29),
+            "duplicate wake Ack cannot restart entry"
+        );
+        assert!(matches!(
+            pending.request(),
+            ProtoEvent::HandoverEnter { serial: 29, .. }
+        ));
+        assert!(pending.accepts_ack(7, 11, 29));
     }
 
     #[test]

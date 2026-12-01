@@ -90,6 +90,40 @@ pub const CAP_CLIPBOARD_FILES: u32 = 1 << 4;
 
 /// File offers require explicit Mousehop paste, with revocable one-shot streams.
 pub const CAP_EXPLICIT_FILE_PASTE: u32 = 1 << 5;
+/// Peer supports a display-wake request before ownership transfer.
+pub const CAP_DISPLAY_WAKE: u32 = 1 << 6;
+
+#[cfg(test)]
+mod display_wake_tests {
+    use super::*;
+
+    #[test]
+    fn display_wake_frames_are_exact_and_serial_scoped() {
+        for event in [
+            ProtoEvent::WakeDisplay { serial: 41 },
+            ProtoEvent::WakeDisplayAck { serial: 41 },
+        ] {
+            let (bytes, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
+            assert_eq!(len, 5);
+            let decoded = decode_fixed_event(&bytes[..len]).unwrap();
+            assert!(matches!(
+                decoded,
+                ProtoEvent::WakeDisplay { serial: 41 } | ProtoEvent::WakeDisplayAck { serial: 41 }
+            ));
+            assert_eq!(decoded.event_type() as u8, bytes[0]);
+            for short in 0..len {
+                assert!(decode_fixed_event(&bytes[..short]).is_err());
+            }
+            assert!(decode_fixed_event(&bytes[..len + 1]).is_err());
+            let mut zero = bytes;
+            zero[1..5].fill(0);
+            assert!(matches!(
+                decode_fixed_event(&zero[..len]),
+                Err(ProtocolError::InvalidHandoverSerial)
+            ));
+        }
+    }
+}
 pub const FILE_PASTE_CONTROL_VERSION: u8 = 1;
 
 #[cfg(test)]
@@ -121,7 +155,12 @@ pub const PROTOCOL_CAPABILITIES: u32 = CAP_ATOMIC_HANDOVER
     | CAP_CLIPBOARD_V2
     | CAP_CLIPBOARD_IMAGE
     | CAP_CLIPBOARD_FILES
-    | CAP_EXPLICIT_FILE_PASTE;
+    | CAP_EXPLICIT_FILE_PASTE
+    | if cfg!(target_os = "macos") {
+        CAP_DISPLAY_WAKE
+    } else {
+        0
+    };
 
 /// error type for protocol violations
 #[derive(Debug, Error)]
@@ -374,6 +413,10 @@ pub enum ProtoEvent {
     /// watchdog released held keys). The sender must release an exactly
     /// matching active capture instead of continuing to send into a void.
     OwnershipLost { serial: u32 },
+    /// Power-only request; neither grants input ownership nor injects keys.
+    WakeDisplay { serial: u32 },
+    /// The receiver accepted the power request, not an unlock acknowledgement.
+    WakeDisplayAck { serial: u32 },
 }
 
 impl Display for ProtoEvent {
@@ -469,6 +512,8 @@ impl Display for ProtoEvent {
                 write!(f, "HandoverLeaveAck({serial})")
             }
             ProtoEvent::OwnershipLost { serial } => write!(f, "OwnershipLost({serial})"),
+            ProtoEvent::WakeDisplay { serial } => write!(f, "WakeDisplay({serial})"),
+            ProtoEvent::WakeDisplayAck { serial } => write!(f, "WakeDisplayAck({serial})"),
         }
     }
 }
@@ -521,6 +566,8 @@ pub enum EventType {
     ClipboardStreamOffer,
     /// Versioned cancellation for explicit, one-shot file paste.
     FilePasteCancel,
+    WakeDisplay,
+    WakeDisplayAck,
 }
 
 fn input_event_wire_len(event_type: EventType) -> Option<usize> {
@@ -642,6 +689,8 @@ impl ProtoEvent {
             ProtoEvent::HandoverLeave { .. } => EventType::HandoverLeave,
             ProtoEvent::HandoverLeaveAck { .. } => EventType::HandoverLeaveAck,
             ProtoEvent::OwnershipLost { .. } => EventType::OwnershipLost,
+            ProtoEvent::WakeDisplay { .. } => EventType::WakeDisplay,
+            ProtoEvent::WakeDisplayAck { .. } => EventType::WakeDisplayAck,
         }
     }
 }
@@ -766,6 +815,12 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
             EventType::OwnershipLost => Ok(Self::OwnershipLost {
                 serial: decode_nonzero_handover_serial(&mut buf)?,
             }),
+            EventType::WakeDisplay => Ok(Self::WakeDisplay {
+                serial: decode_nonzero_handover_serial(&mut buf)?,
+            }),
+            EventType::WakeDisplayAck => Ok(Self::WakeDisplayAck {
+                serial: decode_nonzero_handover_serial(&mut buf)?,
+            }),
         }
     }
 }
@@ -814,6 +869,7 @@ pub fn decode_fixed_event(bytes: &[u8]) -> Result<ProtoEvent, ProtocolError> {
         EventType::HandoverAck => (bytes.len() == 6, "6 bytes"),
         EventType::HandoverLeave => (bytes.len() == 9, "9 bytes"),
         EventType::HandoverLeaveAck | EventType::OwnershipLost => (bytes.len() == 5, "5 bytes"),
+        EventType::WakeDisplay | EventType::WakeDisplayAck => (bytes.len() == 5, "5 bytes"),
         EventType::Clipboard | EventType::DisplayLayout | EventType::ClipboardStreamOffer => {
             (false, "a dedicated variable-length frame")
         }
@@ -987,9 +1043,10 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                     encode_u32(buf, len, serial);
                     encode_u32(buf, len, mode);
                 }
-                ProtoEvent::HandoverLeaveAck { serial } | ProtoEvent::OwnershipLost { serial } => {
-                    encode_u32(buf, len, serial)
-                }
+                ProtoEvent::HandoverLeaveAck { serial }
+                | ProtoEvent::OwnershipLost { serial }
+                | ProtoEvent::WakeDisplay { serial }
+                | ProtoEvent::WakeDisplayAck { serial } => encode_u32(buf, len, serial),
             }
         }
         (buf, len)

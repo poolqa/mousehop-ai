@@ -534,6 +534,8 @@ impl ListenTask {
             .unwrap_or_default()
             .as_nanos() as u64;
         let mut paused = false;
+        #[cfg(target_os = "macos")]
+        let mut display_wake = crate::macos_power::UserActivity::default();
         loop {
             select! {
                 e = self.listener.next() => {match e {
@@ -542,6 +544,20 @@ impl ListenTask {
                         log::trace!("{event} <-<-<-<-<- {addr} session {session}");
                         last_response.insert(addr, (session, Instant::now()));
                         match event {
+                            ProtoEvent::WakeDisplay { serial } => {
+                                #[cfg(not(target_os = "macos"))]
+                                let _ = serial;
+                                // DTLS identity and session must still be current.
+                                // Waking is independent of input ownership and does
+                                // not clear any lock/recovery gate or inject keys.
+                                if self.listener.get_certificate_fingerprint(addr, session).await.is_none()
+                                    || !self.session_is_current(addr, session)
+                                { continue; }
+                                #[cfg(target_os = "macos")]
+                                if display_wake.wake_display() {
+                                    self.listener.reply(addr, session, ProtoEvent::WakeDisplayAck { serial }).await;
+                                }
+                            }
                             ProtoEvent::Enter(pos) => {
                                 if !remote_input_allowed(&self.locked_hosts, addr) {
                                     log::debug!("dropping Enter from locked host {addr}");
